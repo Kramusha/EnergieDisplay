@@ -1,0 +1,393 @@
+/*
+  Energie-Display Garage - ES3C40P (ESP32-S3, 320x480, ST7796S + FT6336U)
+
+  Loxone -> ESP32 : Modbus TCP (Port 502), Holding-Register 0..5
+  ESP32 -> Loxberry : MQTT (nur die drei Buttons)
+
+  Werte liegen ausschliesslich im RAM.
+
+  Bibliotheken (Arduino Bibliotheksverwalter):
+    - LovyanGFX           (lovyan03)
+    - modbus-esp8266      (Alexander Emelianov)
+    - PubSubClient        (Nick O'Leary)
+*/
+
+#include <WiFi.h>
+#include <ModbusIP_ESP8266.h>
+#include <PubSubClient.h>
+#include <LovyanGFX.hpp>
+#include <time.h>
+
+#include "secrets.h"   // WLAN- und MQTT-Zugangsdaten
+
+const char* TOPIC_BUTTON[3] = {
+  "garage/energie/maxpower",
+  "garage/energie/normal",
+  "garage/energie/ueberschuss"
+};
+
+const uint32_t DATEN_TIMEOUT_MS = 90000;   // ohne Modbus-Daten -> Striche
+const uint32_t PULS_MS          = 500;     // Dauer der "1" beim Button
+const uint32_t MENUE_ZURUECK_MS = 30000;   // Untermenue schliesst sich selbst
+
+// ---------------- Display (Pins laut LCDWIKI ES3C40P) ----------------
+class LGFX : public lgfx::LGFX_Device {
+  lgfx::Panel_ST7796 panel;
+  lgfx::Bus_SPI      bus;
+  lgfx::Light_PWM    licht;
+  lgfx::Touch_FT5x06 touch;
+public:
+  LGFX() {
+    {
+      auto c = bus.config();
+      c.spi_host    = SPI2_HOST;
+      c.spi_mode    = 0;
+      c.freq_write  = 40000000;
+      c.freq_read   = 16000000;
+      c.spi_3wire   = false;
+      c.use_lock    = true;
+      c.dma_channel = SPI_DMA_CH_AUTO;
+      c.pin_sclk    = 12;
+      c.pin_mosi    = 11;
+      c.pin_miso    = 13;
+      c.pin_dc      = 46;
+      bus.config(c);
+      panel.setBus(&bus);
+    }
+    {
+      auto c = panel.config();
+      c.pin_cs       = 10;
+      c.pin_rst      = -1;      // haengt am Reset des ESP32
+      c.pin_busy     = -1;
+      c.panel_width  = 320;
+      c.panel_height = 480;
+      c.readable     = false;
+      c.invert       = true;    // Farben negativ? -> false
+      c.rgb_order    = false;   // Rot/Blau vertauscht? -> true
+      c.bus_shared   = false;
+      panel.config(c);
+    }
+    {
+      auto c = licht.config();
+      c.pin_bl      = 45;
+      c.invert      = false;
+      c.freq        = 5000;
+      c.pwm_channel = 7;
+      licht.config(c);
+      panel.setLight(&licht);
+    }
+    {
+      auto c = touch.config();
+      c.x_min = 0;   c.x_max = 319;
+      c.y_min = 0;   c.y_max = 479;
+      c.pin_int  = 17;
+      c.pin_rst  = 18;
+      c.pin_sda  = 16;
+      c.pin_scl  = 15;
+      c.i2c_port = 0;
+      c.i2c_addr = 0x38;
+      c.freq     = 400000;
+      c.bus_shared      = false;
+      c.offset_rotation = 0;
+      touch.config(c);
+      panel.setTouch(&touch);
+    }
+    setPanel(&panel);
+  }
+};
+
+LGFX lcd;
+LGFX_Sprite bild(&lcd);      // Zeichenpuffer im PSRAM -> kein Flackern
+
+// ---------------- Modbus ----------------
+enum { R_PV, R_NETZ, R_SPEICHER, R_VERBRAUCH, R_SOC, R_LEBEN, R_ANZAHL };
+ModbusIP mb;
+bool     empfangen[R_ANZAHL] = {false};
+uint32_t letzteDaten = 0;
+bool     jeDaten = false;
+
+uint16_t beiSchreiben(TRegister* reg, uint16_t wert) {
+  uint16_t nr = reg->address.address;
+  if (nr < R_ANZAHL) empfangen[nr] = true;
+  letzteDaten = millis();
+  jeDaten = true;
+  return wert;
+}
+
+// ---------------- Netzwerk (eigener Task, blockiert die Anzeige nie) ----
+WiFiClient netz;
+PubSubClient mqtt(netz);
+QueueHandle_t buttonQueue;
+volatile bool mqttOk = false;
+
+void netzTask(void*) {
+  uint32_t wlanWegSeit = millis(), letzterMqttVersuch = 0, letzterNtp = 0;
+  uint32_t ausUm[3] = {0, 0, 0};
+
+  mqtt.setServer(MQTT_SERVER, MQTT_PORT);
+  mqtt.setSocketTimeout(3);
+
+  for (;;) {
+    uint32_t jetzt = millis();
+
+    if (WiFi.status() != WL_CONNECTED) {
+      mqttOk = false;
+      if (jetzt - wlanWegSeit > 20000) {      // haengende Verbindung loesen
+        WiFi.disconnect();
+        WiFi.begin(WLAN_NAME, WLAN_PASSWORT);
+        wlanWegSeit = jetzt;
+      }
+    } else {
+      wlanWegSeit = jetzt;
+
+      // NTP: bis zum Erfolg alle 15 s, danach alle 4 Stunden
+      bool zeitOk = time(nullptr) > 1700000000;
+      uint32_t abstand = zeitOk ? 4UL * 3600UL * 1000UL : 15000UL;
+      if (letzterNtp == 0 || jetzt - letzterNtp > abstand) {
+        configTzTime("CET-1CEST,M3.5.0,M10.5.0/3", "pool.ntp.org", "time.nist.gov");
+        letzterNtp = jetzt;
+      }
+
+      if (!mqtt.connected() && (letzterMqttVersuch == 0 || jetzt - letzterMqttVersuch > 5000)) {
+        letzterMqttVersuch = jetzt;
+        String id = "energie-display-" + String((uint32_t)ESP.getEfuseMac(), HEX);
+        if (mqtt.connect(id.c_str(), MQTT_USER, MQTT_PASSWORT)) {
+          for (int i = 0; i < 3; i++) mqtt.publish(TOPIC_BUTTON[i], "0");  // nichts bleibt auf 1
+        }
+      }
+      mqtt.loop();
+      mqttOk = mqtt.connected();
+    }
+
+    uint8_t taste;
+    while (xQueueReceive(buttonQueue, &taste, 0) == pdTRUE) {
+      if (mqttOk && mqtt.publish(TOPIC_BUTTON[taste], "1")) ausUm[taste] = millis() + PULS_MS;
+    }
+    for (int i = 0; i < 3; i++) {
+      if (ausUm[i] && (int32_t)(millis() - ausUm[i]) >= 0) {
+        if (mqttOk) mqtt.publish(TOPIC_BUTTON[i], "0");
+        ausUm[i] = 0;
+      }
+    }
+    vTaskDelay(pdMS_TO_TICKS(20));
+  }
+}
+
+// ---------------- Oberflaeche ----------------
+constexpr uint32_t SCHWARZ = 0x000000u, KACHEL = 0x1C232Bu, WEISS = 0xFFFFFFu,
+                   GRAU = 0x8A949Eu, GELB = 0xFFC42Eu, GRUEN = 0x3DD68Cu,
+                   ROT = 0xFF5C5Cu, BLAU = 0x3FA9F5u;
+
+bool menue = false;
+int  gedrueckt = -1;              // zuletzt gedrueckter Button
+bool gesendet = false;
+uint32_t gedruecktUm = 0, letzteBeruehrung = 0;
+
+void text(const char* s, int x, int y, const lgfx::IFont* font, uint32_t farbe,
+          textdatum_t datum = textdatum_t::middle_center) {
+  bild.setFont(font);
+  bild.setTextColor(farbe);
+  bild.setTextDatum(datum);
+  bild.drawString(s, x, y);
+}
+
+bool datenFrisch() { return jeDaten && millis() - letzteDaten < DATEN_TIMEOUT_MS; }
+bool gueltig(int r) { return datenFrisch() && empfangen[r]; }
+int  wert(int r)    { return (int16_t)mb.Hreg(r); }
+
+String kw(int r) {                       // Register = kW * 100
+  if (!gueltig(r)) return "--";
+  String s = String(abs(wert(r)) / 100.0f, 2);
+  s.replace('.', ',');
+  return s;
+}
+
+void statusZeile() {
+  bool wlan = WiFi.status() == WL_CONNECTED;
+  bild.fillCircle(198, 15, 5, wlan ? GRUEN : ROT);
+  text("WLAN", 208, 15, &fonts::efontJA_16, GRAU, textdatum_t::middle_left);
+  bild.fillCircle(260, 15, 5, mqttOk ? GRUEN : ROT);
+  text("MQTT", 270, 15, &fonts::efontJA_16, GRAU, textdatum_t::middle_left);
+}
+
+void symbolSonne(int x, int y) {
+  bild.fillCircle(x, y, 9, GELB);
+  for (int i = 0; i < 8; i++) {
+    float a = i * PI / 4;
+    bild.drawWideLine(x + cos(a) * 13, y + sin(a) * 13, x + cos(a) * 19, y + sin(a) * 19, 1.5f, GELB);
+  }
+}
+void symbolMast(int x, int y, uint32_t f) {
+  bild.drawWideLine(x, y - 18, x - 12, y + 18, 1.5f, f);
+  bild.drawWideLine(x, y - 18, x + 12, y + 18, 1.5f, f);
+  bild.drawWideLine(x - 14, y - 8, x + 14, y - 8, 1.5f, f);
+  bild.drawWideLine(x - 8, y + 6, x + 8, y + 6, 1.5f, f);
+}
+void symbolHaus(int x, int y) {
+  bild.fillTriangle(x - 20, y - 2, x, y - 19, x + 20, y - 2, WEISS);
+  bild.fillRect(x - 14, y - 2, 28, 20, WEISS);
+  bild.fillRect(x - 4, y + 6, 8, 12, KACHEL);
+}
+
+void leistungsKachel(int x, int y, const String& v, const char* name, uint32_t farbe) {
+  text(v.c_str(), x + 75, y + 96, &fonts::FreeSansBold24pt7b, farbe);
+  text("kW", x + 75, y + 132, &fonts::efontJA_16, GRAU);
+  text(name, x + 75, y + 166, &fonts::efontJA_24, GRAU);
+}
+
+void zeichneHaupt() {
+  // Datum und Uhrzeit
+  time_t t = time(nullptr);
+  char zeit[32] = "--.--.  --:--";
+  if (t > 1700000000) {
+    struct tm tm; localtime_r(&t, &tm);
+    const char* tage[] = {"So", "Mo", "Di", "Mi", "Do", "Fr", "Sa"};
+    snprintf(zeit, sizeof(zeit), "%s %02d.%02d.  %02d:%02d",
+             tage[tm.tm_wday], tm.tm_mday, tm.tm_mon + 1, tm.tm_hour, tm.tm_min);
+  }
+  text(zeit, 8, 15, &fonts::efontJA_16, GRAU, textdatum_t::middle_left);
+  statusZeile();
+
+  const int X1 = 6, X2 = 163, Y1 = 30, Y2 = 226, W = 151, H = 190;
+  bild.fillRoundRect(X1, Y1, W, H, 10, KACHEL);
+  bild.fillRoundRect(X2, Y1, W, H, 10, KACHEL);
+  bild.fillRoundRect(X1, Y2, W, H, 10, KACHEL);
+  bild.fillRoundRect(X2, Y2, W, H, 10, KACHEL);
+
+  // PV
+  symbolSonne(X1 + 75, Y1 + 36);
+  leistungsKachel(X1, Y1, kw(R_PV), "PV", WEISS);
+
+  // Netz: + Bezug, - Einspeisung
+  int n = gueltig(R_NETZ) ? wert(R_NETZ) : 0;
+  uint32_t nf = n > 0 ? ROT : (n < 0 ? GRUEN : WEISS);
+  symbolMast(X2 + 75, Y1 + 36, nf);
+  leistungsKachel(X2, Y1, kw(R_NETZ), n > 0 ? "Bezug" : (n < 0 ? "Einspeisung" : "Netz"), nf);
+
+  // Speicher: Stand gross, Leistung darunter
+  String soc = "--";
+  int p = 0;
+  if (gueltig(R_SOC)) { p = constrain(wert(R_SOC), 0, 100); soc = String(p) + " %"; }
+  text("Speicher", X1 + 75, Y2 + 24, &fonts::efontJA_24, GRAU);
+  text(soc.c_str(), X1 + 75, Y2 + 70, &fonts::FreeSansBold24pt7b, WEISS);
+  bild.drawRoundRect(X1 + 15, Y2 + 100, 120, 18, 4, GRAU);
+  if (p > 0) bild.fillRoundRect(X1 + 17, Y2 + 102, max(4, 116 * p / 100), 14, 3, p <= 15 ? ROT : BLAU);
+  int s = gueltig(R_SPEICHER) ? wert(R_SPEICHER) : 0;
+  const char* wie = !gueltig(R_SPEICHER) ? "Leistung" : (s > 4 ? "lädt" : (s < -4 ? "entlädt" : "bereit"));
+  text(wie, X1 + 75, Y2 + 143, &fonts::efontJA_16, GRAU);
+  String sl = kw(R_SPEICHER) + " kW";
+  text(sl.c_str(), X1 + 75, Y2 + 169, &fonts::efontJA_24_b, WEISS);
+
+  // Verbrauch
+  symbolHaus(X2 + 75, Y2 + 36);
+  leistungsKachel(X2, Y2, kw(R_VERBRAUCH), "Verbrauch", WEISS);
+
+  bild.fillRoundRect(6, 424, 308, 50, 10, KACHEL);
+  text("Menü", 160, 449, &fonts::efontJA_24_b, WEISS);
+}
+
+void zeichneMenue() {
+  bild.fillRoundRect(6, 4, 110, 40, 8, KACHEL);
+  text("< Zurück", 61, 24, &fonts::efontJA_16, WEISS);
+  statusZeile();
+
+  const char* namen[3] = {"Max Power", "Normal", "Überschuss"};
+  const uint32_t farben[3] = {ROT, BLAU, GRUEN};
+  for (int i = 0; i < 3; i++) {
+    int y = 56 + i * 140;
+    bool aktiv = gedrueckt == i;
+    bild.fillRoundRect(6, y, 308, 130, 14, aktiv ? farben[i] : KACHEL);
+    bild.fillRoundRect(20, y + 25, 10, 80, 4, aktiv ? WEISS : farben[i]);
+    bild.setTextSize(1.5f);      // efont kennt Umlaute
+    text(namen[i], 170, y + 55, &fonts::efontJA_24_b, aktiv ? SCHWARZ : WEISS);
+    bild.setTextSize(1);
+    if (aktiv) text(gesendet ? "gesendet" : "MQTT nicht verbunden", 170, y + 100,
+                    &fonts::efontJA_16, SCHWARZ);
+  }
+}
+
+void zeichne() {
+  bild.fillScreen(SCHWARZ);
+  if (menue) zeichneMenue(); else zeichneHaupt();
+  bild.pushSprite(0, 0);
+}
+
+void touchPruefen() {
+  static bool warBeruehrt = false;
+  static uint32_t zuletztBeruehrt = 0;
+  int32_t x, y;
+  bool beruehrt = lcd.getTouch(&x, &y);
+  if (beruehrt) {
+    // nur die neue Beruehrung zaehlt (kurze Aussetzer werden ignoriert)
+    if (!warBeruehrt && millis() - zuletztBeruehrt > 150) {
+      letzteBeruehrung = millis();
+      if (!menue) {
+        if (y >= 415) menue = true;
+      } else if (y < 50 && x < 130) {
+        menue = false;
+      } else if (y >= 56 && y < 56 + 3 * 140) {
+        uint8_t i = (y - 56) / 140;
+        gedrueckt = i;
+        gedruecktUm = millis();
+        // ohne Verbindung nichts vormerken, sonst schaltet es spaeter unerwartet
+        gesendet = mqttOk && xQueueSend(buttonQueue, &i, 0) == pdTRUE;
+      }
+      zeichne();
+    }
+    zuletztBeruehrt = millis();
+  }
+  warBeruehrt = beruehrt;
+}
+
+// ---------------- Setup / Loop ----------------
+void setup() {
+  Serial.begin(115200);
+
+  lcd.init();
+  lcd.setRotation(0);          // Hochformat; 2 = um 180 Grad gedreht
+  lcd.setBrightness(200);
+
+  bild.setPsram(true);
+  bild.setColorDepth(16);
+  if (!bild.createSprite(320, 480)) {
+    lcd.setTextColor(TFT_RED);
+    lcd.drawString("PSRAM fehlt: in der IDE 'OPI PSRAM' waehlen", 4, 4);
+    while (true) delay(1000);
+  }
+
+  buttonQueue = xQueueCreate(4, sizeof(uint8_t));
+
+  WiFi.persistent(false);      // nichts ins Flash schreiben
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
+  WiFi.begin(WLAN_NAME, WLAN_PASSWORT);
+
+  mb.server();
+  mb.addHreg(0, 0, R_ANZAHL);
+  mb.onSetHreg(0, beiSchreiben, R_ANZAHL);
+
+  xTaskCreatePinnedToCore(netzTask, "netz", 8192, nullptr, 1, nullptr, 0);
+  zeichne();
+}
+
+void loop() {
+  mb.task();
+  touchPruefen();
+
+  static uint32_t letztesZeichnen = 0;
+  if (gedrueckt >= 0 && millis() - gedruecktUm > 800) { gedrueckt = -1; letztesZeichnen = 0; }
+  if (menue && millis() - letzteBeruehrung > MENUE_ZURUECK_MS) { menue = false; letztesZeichnen = 0; }
+
+  // hoechstens 2x pro Sekunde neu zeichnen
+  if (millis() - letztesZeichnen > 500) {
+    letztesZeichnen = millis();
+    zeichne();
+    static bool gemeldet = false;
+    if (!gemeldet && WiFi.status() == WL_CONNECTED) {
+      gemeldet = true;
+      Serial.print("IP fuer Loxone: ");
+      Serial.println(WiFi.localIP());
+    }
+  }
+  delay(5);
+}
