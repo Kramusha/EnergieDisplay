@@ -284,6 +284,9 @@ void zeichneHaupt() {
 
   bild.fillRoundRect(6, 424, 308, 50, 10, KACHEL);
   text("Menü", 160, 449, &fonts::efontJA_24_b, WEISS);
+  if (WiFi.status() == WL_CONNECTED)    // IP = Adresse fuer Loxone
+    text(WiFi.localIP().toString().c_str(), 306, 449, &fonts::efontJA_16, GRAU,
+         textdatum_t::middle_right);
 }
 
 void zeichneMenue() {
