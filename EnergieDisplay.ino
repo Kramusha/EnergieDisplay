@@ -1,8 +1,25 @@
 /*
   Energie-Display Garage - ES3C40P (ESP32-S3, 320x480, ST7796S + FT6336U)
 
-  Loxone -> ESP32 : Modbus TCP (Port 502), Holding-Register 0..5
-  ESP32 -> Loxberry : MQTT (nur die drei Buttons)
+  Zweck: zeigt PV, Netz, Speicher und Verbrauch an und bietet drei Buttons
+  (Max Power / Normal / Ueberschuss).
+
+  Datenfluss:
+    Loxone -> ESP32    : Modbus TCP (Port 502), Holding-Register 0..5
+    ESP32  -> Loxberry : MQTT (nur die drei Buttons, Impuls "1" dann "0")
+
+  Register (16 Bit mit Vorzeichen):
+    0 PV          kW * 100
+    1 Netz        kW * 100   (+ Bezug, - Einspeisung)
+    2 Speicher    kW * 100   (+ Laden, - Entladen)
+    3 Verbrauch   kW * 100
+    4 Ladestand   %
+    5 Lebenszeichen (Loxone wechselt alle 30 s zwischen 0 und 1)
+
+  Aufteilung auf die zwei Kerne:
+    loop()     Modbus, Touch, Zeichnen
+    netzTask() WLAN, Uhrzeit (NTP), MQTT  (auf Kern 0, damit ein haengender
+               Verbindungsaufbau die Anzeige nicht einfriert)
 
   Werte liegen ausschliesslich im RAM.
 
@@ -12,6 +29,7 @@
     - PubSubClient        (Nick O'Leary)
 */
 
+// ---------------- Bibliotheken ----------------
 #include <WiFi.h>
 #include <ModbusIP_ESP8266.h>
 #include <PubSubClient.h>
@@ -20,17 +38,25 @@
 
 #include "secrets.h"   // WLAN- und MQTT-Zugangsdaten
 
+// ---------------- Einstellungen ----------------
+// MQTT-Topics der Buttons. Reihenfolge = Reihenfolge im Menue (oben -> unten),
+// muss zu namen[] und farben[] in zeichneMenue() passen.
 const char* TOPIC_BUTTON[3] = {
   "garage/energie/maxpower",
   "garage/energie/normal",
   "garage/energie/ueberschuss"
 };
 
+// Zeiten in Millisekunden, hier gefahrlos anpassbar.
+// DATEN_TIMEOUT_MS muss deutlich groesser sein als der Takt des Lebenszeichens.
 const uint32_t DATEN_TIMEOUT_MS = 90000;   // ohne Modbus-Daten -> Striche
 const uint32_t PULS_MS          = 500;     // Dauer der "1" beim Button
 const uint32_t MENUE_ZURUECK_MS = 30000;   // Untermenue schliesst sich selbst
 
 // ---------------- Display (Pins laut LCDWIKI ES3C40P) ----------------
+// Beschreibt die Hardware fuer LovyanGFX: SPI-Bus, Displaytreiber, Hintergrund-
+// beleuchtung (PWM) und kapazitiver Touch (I2C). Aendern muss man hier nur etwas
+// bei einem anderen Board oder bei falschen Farben.
 class LGFX : public lgfx::LGFX_Device {
   lgfx::Panel_ST7796 panel;
   lgfx::Bus_SPI      bus;
@@ -39,6 +65,7 @@ class LGFX : public lgfx::LGFX_Device {
 public:
   LGFX() {
     {
+      // SPI-Bus zum Display. Bei Bildfehlern freq_write senken (z. B. 27000000).
       auto c = bus.config();
       c.spi_host    = SPI2_HOST;
       c.spi_mode    = 0;
@@ -55,6 +82,7 @@ public:
       panel.setBus(&bus);
     }
     {
+      // Panel: Aufloesung im Hochformat und Farbdarstellung.
       auto c = panel.config();
       c.pin_cs       = 10;
       c.pin_rst      = -1;      // haengt am Reset des ESP32
@@ -68,6 +96,7 @@ public:
       panel.config(c);
     }
     {
+      // Hintergrundbeleuchtung; die Helligkeit wird in setup() gesetzt.
       auto c = licht.config();
       c.pin_bl      = 45;
       c.invert      = false;
@@ -77,6 +106,7 @@ public:
       panel.setLight(&licht);
     }
     {
+      // Touch-Controller (FT6336U, kompatibel zum FT5x06-Treiber).
       auto c = touch.config();
       c.x_min = 0;   c.x_max = 319;
       c.y_min = 0;   c.y_max = 479;
@@ -96,16 +126,25 @@ public:
   }
 };
 
+// lcd = echtes Display, bild = unsichtbare Leinwand, die am Stueck uebertragen wird.
 LGFX lcd;
 LGFX_Sprite bild(&lcd);      // Zeichenpuffer im PSRAM -> kein Flackern
 
 // ---------------- Modbus ----------------
+// Loxone ist Modbus-Master und schreibt, der ESP32 ist Slave und haelt die Register.
+// Neuer Wert: hier vor R_ANZAHL eintragen, in Loxone einen Aktor anlegen und in
+// zeichneHaupt() anzeigen. R_ANZAHL bleibt immer der letzte Eintrag.
 enum { R_PV, R_NETZ, R_SPEICHER, R_VERBRAUCH, R_SOC, R_LEBEN, R_ANZAHL };
 ModbusIP mb;
+// empfangen[]: wurde das Register seit dem Start beschrieben? (sonst "--" statt 0)
+// letzteDaten / jeDaten: Zeitpunkt des letzten Schreibzugriffs fuer den Timeout.
 bool     empfangen[R_ANZAHL] = {false};
 uint32_t letzteDaten = 0;
 bool     jeDaten = false;
 
+// Callback der Modbus-Bibliothek bei jedem Schreibzugriff. Jeder Zugriff (egal
+// welches Register) gilt als Lebenszeichen. Der Rueckgabewert wird gespeichert,
+// hier koennte man also Werte pruefen oder umrechnen.
 uint16_t beiSchreiben(TRegister* reg, uint16_t wert) {
   uint16_t nr = reg->address.address;
   if (nr < R_ANZAHL) empfangen[nr] = true;
@@ -115,12 +154,19 @@ uint16_t beiSchreiben(TRegister* reg, uint16_t wert) {
 }
 
 // ---------------- Netzwerk (eigener Task, blockiert die Anzeige nie) ----
+// buttonQueue uebergibt Tastendruecke von loop() an netzTask(), damit nur ein Task
+// den MQTT-Client benutzt. mqttOk wird fuer die Statusanzeige gelesen.
 WiFiClient netz;
 PubSubClient mqtt(netz);
 QueueHandle_t buttonQueue;
 volatile bool mqttOk = false;
 
+// Endlosschleife (alle 20 ms): WLAN ueberwachen, Uhrzeit holen, MQTT verbinden,
+// Button-Impulse senden.
+// Ausbaumoeglichkeit: MQTT-Themen abonnieren (mqtt.subscribe + mqtt.setCallback),
+// z. B. um den in Loxone aktiven Modus am Button anzuzeigen.
 void netzTask(void*) {
+  // ausUm[i]: wann beim Button i die "0" faellig ist (0 = kein Impuls offen).
   uint32_t wlanWegSeit = millis(), letzterMqttVersuch = 0, letzterNtp = 0;
   uint32_t ausUm[3] = {0, 0, 0};
 
@@ -130,6 +176,7 @@ void netzTask(void*) {
   for (;;) {
     uint32_t jetzt = millis();
 
+    // --- WLAN: nach 20 s ohne Verbindung aktiv neu verbinden ---
     if (WiFi.status() != WL_CONNECTED) {
       mqttOk = false;
       if (jetzt - wlanWegSeit > 20000) {      // haengende Verbindung loesen
@@ -148,6 +195,7 @@ void netzTask(void*) {
         letzterNtp = jetzt;
       }
 
+      // --- MQTT: hoechstens alle 5 s ein neuer Verbindungsversuch ---
       if (!mqtt.connected() && (letzterMqttVersuch == 0 || jetzt - letzterMqttVersuch > 5000)) {
         letzterMqttVersuch = jetzt;
         String id = "energie-display-" + String((uint32_t)ESP.getEfuseMac(), HEX);
@@ -159,6 +207,7 @@ void netzTask(void*) {
       mqttOk = mqtt.connected();
     }
 
+    // --- Buttons: "1" senden und die "0" nach PULS_MS vormerken (ohne delay) ---
     uint8_t taste;
     while (xQueueReceive(buttonQueue, &taste, 0) == pdTRUE) {
       if (mqttOk && mqtt.publish(TOPIC_BUTTON[taste], "1")) ausUm[taste] = millis() + PULS_MS;
@@ -174,15 +223,18 @@ void netzTask(void*) {
 }
 
 // ---------------- Oberflaeche ----------------
+// Farben als 0xRRGGBB. Hier laesst sich das Aussehen zentral aendern.
 constexpr uint32_t SCHWARZ = 0x000000u, KACHEL = 0x1C232Bu, WEISS = 0xFFFFFFu,
                    GRAU = 0x8A949Eu, GELB = 0xFFC42Eu, GRUEN = 0x3DD68Cu,
                    ROT = 0xFF5C5Cu, BLAU = 0x3FA9F5u;
 
+// Zustand der Bedienoberflaeche: aktive Seite und Rueckmeldung zum Tastendruck.
 bool menue = false;
 int  gedrueckt = -1;              // zuletzt gedrueckter Button
 bool gesendet = false;
 uint32_t gedruecktUm = 0, letzteBeruehrung = 0;
 
+// Hilfsfunktion: Text an (x, y) zeichnen; datum bestimmt, welcher Punkt das ist.
 void text(const char* s, int x, int y, const lgfx::IFont* font, uint32_t farbe,
           textdatum_t datum = textdatum_t::middle_center) {
   bild.setFont(font);
@@ -191,10 +243,14 @@ void text(const char* s, int x, int y, const lgfx::IFont* font, uint32_t farbe,
   bild.drawString(s, x, y);
 }
 
+// Gueltigkeit und Zugriff: angezeigt wird nur, was empfangen wurde und nicht
+// veraltet ist. wert() deutet das Register als Zahl mit Vorzeichen.
 bool datenFrisch() { return jeDaten && millis() - letzteDaten < DATEN_TIMEOUT_MS; }
 bool gueltig(int r) { return datenFrisch() && empfangen[r]; }
 int  wert(int r)    { return (int16_t)mb.Hreg(r); }
 
+// Register -> Anzeigetext mit Komma. Das Vorzeichen faellt weg, die Richtung
+// zeigt die jeweilige Kachel als Wort (Bezug, laedt usw.).
 String kw(int r) {                       // Register = kW * 100
   if (!gueltig(r)) return "--";
   String s = String(abs(wert(r)) / 100.0f, 2);
@@ -202,6 +258,7 @@ String kw(int r) {                       // Register = kW * 100
   return s;
 }
 
+// Verbindungsstatus rechts oben (gruen = verbunden, rot = getrennt).
 void statusZeile() {
   bool wlan = WiFi.status() == WL_CONNECTED;
   bild.fillCircle(198, 15, 5, wlan ? GRUEN : ROT);
@@ -210,6 +267,7 @@ void statusZeile() {
   text("MQTT", 270, 15, &fonts::efontJA_16, GRAU, textdatum_t::middle_left);
 }
 
+// Symbole aus Grundformen, (x, y) ist jeweils die Mitte.
 void symbolSonne(int x, int y) {
   bild.fillCircle(x, y, 9, GELB);
   for (int i = 0; i < 8; i++) {
@@ -229,12 +287,15 @@ void symbolHaus(int x, int y) {
   bild.fillRect(x - 4, y + 6, 8, 12, KACHEL);
 }
 
+// Inhalt einer Kachel: grosser Wert, Einheit, Name. (x, y) = linke obere Ecke.
 void leistungsKachel(int x, int y, const String& v, const char* name, uint32_t farbe) {
   text(v.c_str(), x + 75, y + 96, &fonts::FreeSansBold24pt7b, farbe);
   text("kW", x + 75, y + 132, &fonts::efontJA_16, GRAU);
   text(name, x + 75, y + 166, &fonts::efontJA_24, GRAU);
 }
 
+// Hauptseite: Kopfzeile, vier Kacheln im 2x2-Raster, unten Menueleiste mit IP.
+// Weitere Ideen: PV-Ueberschuss farblich hervorheben, Tagesertrag anzeigen.
 void zeichneHaupt() {
   // Datum und Uhrzeit
   time_t t = time(nullptr);
@@ -248,6 +309,7 @@ void zeichneHaupt() {
   text(zeit, 8, 15, &fonts::efontJA_16, GRAU, textdatum_t::middle_left);
   statusZeile();
 
+  // Raster: linke/rechte Spalte, obere/untere Reihe, Kachelgroesse.
   const int X1 = 6, X2 = 163, Y1 = 30, Y2 = 226, W = 151, H = 190;
   bild.fillRoundRect(X1, Y1, W, H, 10, KACHEL);
   bild.fillRoundRect(X2, Y1, W, H, 10, KACHEL);
@@ -272,6 +334,7 @@ void zeichneHaupt() {
   text(soc.c_str(), X1 + 75, Y2 + 70, &fonts::FreeSansBold24pt7b, WEISS);
   bild.drawRoundRect(X1 + 15, Y2 + 100, 120, 18, 4, GRAU);
   if (p > 0) bild.fillRoundRect(X1 + 17, Y2 + 102, max(4, 116 * p / 100), 14, 3, p <= 15 ? ROT : BLAU);
+  // Totband von +/-0,04 kW, damit die Anzeige bei Ruhe nicht hin und her springt.
   int s = gueltig(R_SPEICHER) ? wert(R_SPEICHER) : 0;
   const char* wie = !gueltig(R_SPEICHER) ? "Leistung" : (s > 4 ? "lädt" : (s < -4 ? "entlädt" : "bereit"));
   text(wie, X1 + 75, Y2 + 143, &fonts::efontJA_16, GRAU);
@@ -282,6 +345,7 @@ void zeichneHaupt() {
   symbolHaus(X2 + 75, Y2 + 36);
   leistungsKachel(X2, Y2, kw(R_VERBRAUCH), "Verbrauch", WEISS);
 
+  // Menueleiste (Touch-Bereich siehe touchPruefen).
   bild.fillRoundRect(6, 424, 308, 50, 10, KACHEL);
   text("Menü", 160, 449, &fonts::efontJA_24_b, WEISS);
   if (WiFi.status() == WL_CONNECTED)    // IP = Adresse fuer Loxone
@@ -289,6 +353,11 @@ void zeichneHaupt() {
          textdatum_t::middle_right);
 }
 
+// Untermenue: Zurueck-Feld und drei grosse Buttons. Ein gedrueckter Button leuchtet
+// kurz in seiner Farbe und meldet, ob der Befehl abgesetzt werden konnte
+// ("gesendet" ist keine Bestaetigung von Loxone).
+// Fuer einen vierten Button: TOPIC_BUTTON, namen, farben, ausUm, die Schleifen
+// mit "3", die Hoehen (130/140) und den Touch-Bereich anpassen.
 void zeichneMenue() {
   bild.fillRoundRect(6, 4, 110, 40, 8, KACHEL);
   text("< Zurück", 61, 24, &fonts::efontJA_16, WEISS);
@@ -309,12 +378,15 @@ void zeichneMenue() {
   }
 }
 
+// Aktive Seite in den Puffer zeichnen und dann flimmerfrei ausgeben.
 void zeichne() {
   bild.fillScreen(SCHWARZ);
   if (menue) zeichneMenue(); else zeichneHaupt();
   bild.pushSprite(0, 0);
 }
 
+// Wertet nur den Beginn einer Beruehrung aus (Festhalten loest nicht mehrfach aus).
+// Die Koordinaten muessen zu den gezeichneten Flaechen passen.
 void touchPruefen() {
   static bool warBeruehrt = false;
   static uint32_t zuletztBeruehrt = 0;
@@ -343,6 +415,7 @@ void touchPruefen() {
 }
 
 // ---------------- Setup / Loop ----------------
+// Einmalig beim Start: Display, Zeichenpuffer, WLAN, Modbus-Server, Netz-Task.
 void setup() {
   Serial.begin(115200);
 
@@ -350,6 +423,7 @@ void setup() {
   lcd.setRotation(0);          // Hochformat; 2 = um 180 Grad gedreht
   lcd.setBrightness(200);
 
+  // Ein ganzes Bild (ca. 300 kB) passt nur ins PSRAM.
   bild.setPsram(true);
   bild.setColorDepth(16);
   if (!bild.createSprite(320, 480)) {
@@ -365,6 +439,7 @@ void setup() {
   WiFi.setSleep(false);
   WiFi.begin(WLAN_NAME, WLAN_PASSWORT);
 
+  // Modbus-Server starten und die Register 0..R_ANZAHL-1 anlegen.
   mb.server();
   mb.addHreg(0, 0, R_ANZAHL);
   mb.onSetHreg(0, beiSchreiben, R_ANZAHL);
@@ -373,6 +448,9 @@ void setup() {
   zeichne();
 }
 
+// Laeuft staendig: Modbus bedienen, Touch abfragen, Zeitablaeufe, neu zeichnen.
+// Hier kein langes delay() einbauen, sonst reagieren Touch und Modbus traege.
+// Idee: Helligkeit nachts oder ohne Beruehrung mit lcd.setBrightness() senken.
 void loop() {
   mb.task();
   touchPruefen();
