@@ -2,11 +2,11 @@
   Energie-Display Garage - ES3C40P (ESP32-S3, 320x480, ST7796S + FT6336U)
 
   Zweck: zeigt PV, Netz, Speicher und Verbrauch an und bietet drei Buttons
-  (Max Power / Normal / Ueberschuss).
+  (Max Power / Normal / Ueberschuss) sowie einen fuer das Garagentor.
 
   Datenfluss:
     Loxone -> ESP32    : Modbus TCP (Port 502), Holding-Register 0..5
-    ESP32  -> Loxberry : MQTT (nur die drei Buttons, Impuls "1" dann "0")
+    ESP32  -> Loxberry : MQTT (nur die Buttons, Impuls "1" dann "0")
 
   Register (16 Bit mit Vorzeichen):
     0 PV          kW * 100
@@ -39,12 +39,14 @@
 #include "secrets.h"   // WLAN- und MQTT-Zugangsdaten
 
 // ---------------- Einstellungen ----------------
-// MQTT-Topics der Buttons. Reihenfolge = Reihenfolge im Menue (oben -> unten),
-// muss zu namen[] und farben[] in zeichneMenue() passen.
-const char* TOPIC_BUTTON[3] = {
+// MQTT-Topics der Buttons. 0..2 = Reihenfolge im Menue (oben -> unten), muss zu
+// namen[] und farben[] in zeichneMenue() passen. 3 = Garagentor (Hauptseite).
+enum { T_GARAGE = 3, T_ANZAHL = 4 };
+const char* TOPIC_BUTTON[T_ANZAHL] = {
   "garage/energie/maxpower",
   "garage/energie/normal",
-  "garage/energie/ueberschuss"
+  "garage/energie/ueberschuss",
+  "garage/energie/garagentor"
 };
 
 // Zeiten in Millisekunden, hier gefahrlos anpassbar.
@@ -168,7 +170,7 @@ volatile bool mqttOk = false;
 void netzTask(void*) {
   // ausUm[i]: wann beim Button i die "0" faellig ist (0 = kein Impuls offen).
   uint32_t wlanWegSeit = millis(), letzterMqttVersuch = 0, letzterNtp = 0;
-  uint32_t ausUm[3] = {0, 0, 0};
+  uint32_t ausUm[T_ANZAHL] = {0};
 
   mqtt.setServer(MQTT_SERVER, MQTT_PORT);
   mqtt.setSocketTimeout(3);
@@ -200,7 +202,7 @@ void netzTask(void*) {
         letzterMqttVersuch = jetzt;
         String id = "energie-display-" + String((uint32_t)ESP.getEfuseMac(), HEX);
         if (mqtt.connect(id.c_str(), MQTT_USER, MQTT_PASSWORT)) {
-          for (int i = 0; i < 3; i++) mqtt.publish(TOPIC_BUTTON[i], "0");  // nichts bleibt auf 1
+          for (int i = 0; i < T_ANZAHL; i++) mqtt.publish(TOPIC_BUTTON[i], "0");  // nichts bleibt auf 1
         }
       }
       mqtt.loop();
@@ -212,7 +214,7 @@ void netzTask(void*) {
     while (xQueueReceive(buttonQueue, &taste, 0) == pdTRUE) {
       if (mqttOk && mqtt.publish(TOPIC_BUTTON[taste], "1")) ausUm[taste] = millis() + PULS_MS;
     }
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < T_ANZAHL; i++) {
       if (ausUm[i] && (int32_t)(millis() - ausUm[i]) >= 0) {
         if (mqttOk) mqtt.publish(TOPIC_BUTTON[i], "0");
         ausUm[i] = 0;
@@ -289,12 +291,13 @@ void symbolHaus(int x, int y) {
 
 // Inhalt einer Kachel: grosser Wert, Einheit, Name. (x, y) = linke obere Ecke.
 void leistungsKachel(int x, int y, const String& v, const char* name, uint32_t farbe) {
-  text(v.c_str(), x + 75, y + 96, &fonts::FreeSansBold24pt7b, farbe);
-  text("kW", x + 75, y + 132, &fonts::efontJA_16, GRAU);
-  text(name, x + 75, y + 166, &fonts::efontJA_24, GRAU);
+  text(v.c_str(), x + 75, y + 74, &fonts::FreeSansBold24pt7b, farbe);
+  text("kW", x + 75, y + 106, &fonts::efontJA_16, GRAU);
+  text(name, x + 75, y + 139, &fonts::efontJA_24, GRAU);
 }
 
-// Hauptseite: Kopfzeile, vier Kacheln im 2x2-Raster, unten Menueleiste mit IP.
+// Hauptseite: Kopfzeile, vier Kacheln im 2x2-Raster, Garagentor-Button und unten
+// die Menueleiste mit IP.
 // Weitere Ideen: PV-Ueberschuss farblich hervorheben, Tagesertrag anzeigen.
 void zeichneHaupt() {
   // Datum und Uhrzeit
@@ -310,43 +313,51 @@ void zeichneHaupt() {
   statusZeile();
 
   // Raster: linke/rechte Spalte, obere/untere Reihe, Kachelgroesse.
-  const int X1 = 6, X2 = 163, Y1 = 30, Y2 = 226, W = 151, H = 190;
+  const int X1 = 6, X2 = 163, Y1 = 30, Y2 = 198, W = 151, H = 162;
   bild.fillRoundRect(X1, Y1, W, H, 10, KACHEL);
   bild.fillRoundRect(X2, Y1, W, H, 10, KACHEL);
   bild.fillRoundRect(X1, Y2, W, H, 10, KACHEL);
   bild.fillRoundRect(X2, Y2, W, H, 10, KACHEL);
 
   // PV
-  symbolSonne(X1 + 75, Y1 + 36);
+  symbolSonne(X1 + 75, Y1 + 28);
   leistungsKachel(X1, Y1, kw(R_PV), "PV", WEISS);
 
   // Netz: + Bezug, - Einspeisung
   int n = gueltig(R_NETZ) ? wert(R_NETZ) : 0;
   uint32_t nf = n > 0 ? ROT : (n < 0 ? GRUEN : WEISS);
-  symbolMast(X2 + 75, Y1 + 36, nf);
+  symbolMast(X2 + 75, Y1 + 28, nf);
   leistungsKachel(X2, Y1, kw(R_NETZ), n > 0 ? "Bezug" : (n < 0 ? "Einspeisung" : "Netz"), nf);
 
   // Speicher: Stand gross, Leistung darunter
   String soc = "--";
   int p = 0;
   if (gueltig(R_SOC)) { p = constrain(wert(R_SOC), 0, 100); soc = String(p) + " %"; }
-  text("Speicher", X1 + 75, Y2 + 24, &fonts::efontJA_24, GRAU);
-  text(soc.c_str(), X1 + 75, Y2 + 70, &fonts::FreeSansBold24pt7b, WEISS);
-  bild.drawRoundRect(X1 + 15, Y2 + 100, 120, 18, 4, GRAU);
-  if (p > 0) bild.fillRoundRect(X1 + 17, Y2 + 102, max(4, 116 * p / 100), 14, 3, p <= 15 ? ROT : BLAU);
+  text("Speicher", X1 + 75, Y2 + 18, &fonts::efontJA_24, GRAU);
+  text(soc.c_str(), X1 + 75, Y2 + 56, &fonts::FreeSansBold24pt7b, WEISS);
+  bild.drawRoundRect(X1 + 15, Y2 + 82, 120, 16, 4, GRAU);
+  if (p > 0) bild.fillRoundRect(X1 + 17, Y2 + 84, max(4, 116 * p / 100), 12, 3, p <= 15 ? ROT : BLAU);
   // Totband von +/-0,04 kW, damit die Anzeige bei Ruhe nicht hin und her springt.
   int s = gueltig(R_SPEICHER) ? wert(R_SPEICHER) : 0;
   const char* wie = !gueltig(R_SPEICHER) ? "Leistung" : (s > 4 ? "lädt" : (s < -4 ? "entlädt" : "bereit"));
-  text(wie, X1 + 75, Y2 + 143, &fonts::efontJA_16, GRAU);
+  text(wie, X1 + 75, Y2 + 114, &fonts::efontJA_16, GRAU);
   String sl = kw(R_SPEICHER) + " kW";
-  text(sl.c_str(), X1 + 75, Y2 + 169, &fonts::efontJA_24_b, WEISS);
+  text(sl.c_str(), X1 + 75, Y2 + 141, &fonts::efontJA_24_b, WEISS);
 
   // Verbrauch
-  symbolHaus(X2 + 75, Y2 + 36);
+  symbolHaus(X2 + 75, Y2 + 28);
   leistungsKachel(X2, Y2, kw(R_VERBRAUCH), "Verbrauch", WEISS);
+
+  // Garagentor-Button (y 366..418). Leuchtet nach dem Antippen kurz auf.
+  bool tor = gedrueckt == T_GARAGE;
+  bild.fillRoundRect(6, 366, 308, 52, 10, tor ? GELB : KACHEL);
+  bild.drawRoundRect(6, 366, 308, 52, 10, GELB);
+  text(!tor ? "Garagentor" : (gesendet ? "gesendet" : "MQTT nicht verbunden"), 160, 392,
+       &fonts::efontJA_24_b, tor ? SCHWARZ : WEISS);
 
   // Menueleiste (Touch-Bereich siehe touchPruefen).
   bild.fillRoundRect(6, 424, 308, 50, 10, KACHEL);
+  for (int i = 0; i < 3; i++) bild.fillRect(108, 441 + i * 7, 20, 3, WEISS);   // drei Striche
   text("Menü", 160, 449, &fonts::efontJA_24_b, WEISS);
   if (WiFi.status() == WL_CONNECTED)    // IP = Adresse fuer Loxone
     text(WiFi.localIP().toString().c_str(), 306, 449, &fonts::efontJA_16, GRAU,
@@ -356,8 +367,8 @@ void zeichneHaupt() {
 // Untermenue: Zurueck-Feld und drei grosse Buttons. Ein gedrueckter Button leuchtet
 // kurz in seiner Farbe und meldet, ob der Befehl abgesetzt werden konnte
 // ("gesendet" ist keine Bestaetigung von Loxone).
-// Fuer einen vierten Button: TOPIC_BUTTON, namen, farben, ausUm, die Schleifen
-// mit "3", die Hoehen (130/140) und den Touch-Bereich anpassen.
+// Fuer einen weiteren Menue-Button: TOPIC_BUTTON, T_GARAGE, T_ANZAHL, namen,
+// farben, die Schleife mit "3", die Hoehen (130/140) und den Touch-Bereich anpassen.
 void zeichneMenue() {
   bild.fillRoundRect(6, 4, 110, 40, 8, KACHEL);
   text("< Zurück", 61, 24, &fonts::efontJA_16, WEISS);
@@ -385,6 +396,14 @@ void zeichne() {
   bild.pushSprite(0, 0);
 }
 
+// Button-Druck merken (Rueckmeldung) und an den Netz-Task uebergeben.
+// Ohne Verbindung nichts vormerken, sonst schaltet es spaeter unerwartet.
+void tasteSenden(uint8_t i) {
+  gedrueckt = i;
+  gedruecktUm = millis();
+  gesendet = mqttOk && xQueueSend(buttonQueue, &i, 0) == pdTRUE;
+}
+
 // Wertet nur den Beginn einer Beruehrung aus (Festhalten loest nicht mehrfach aus).
 // Die Koordinaten muessen zu den gezeichneten Flaechen passen.
 void touchPruefen() {
@@ -397,15 +416,12 @@ void touchPruefen() {
     if (!warBeruehrt && millis() - zuletztBeruehrt > 150) {
       letzteBeruehrung = millis();
       if (!menue) {
-        if (y >= 415) menue = true;
+        if (y >= 421) menue = true;
+        else if (y >= 363) tasteSenden(T_GARAGE);
       } else if (y < 50 && x < 130) {
         menue = false;
       } else if (y >= 56 && y < 56 + 3 * 140) {
-        uint8_t i = (y - 56) / 140;
-        gedrueckt = i;
-        gedruecktUm = millis();
-        // ohne Verbindung nichts vormerken, sonst schaltet es spaeter unerwartet
-        gesendet = mqttOk && xQueueSend(buttonQueue, &i, 0) == pdTRUE;
+        tasteSenden((y - 56) / 140);
       }
       zeichne();
     }
