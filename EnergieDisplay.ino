@@ -51,6 +51,11 @@ const char* TOPIC_BUTTON[T_ANZAHL] = {
 
 // Zeiten in Millisekunden, hier gefahrlos anpassbar.
 // DATEN_TIMEOUT_MS muss deutlich groesser sein als der Takt des Lebenszeichens.
+// Netz wird erst ab dieser Leistung rot (Bezug) bzw. gruen (Einspeisung).
+// Einheit wie das Register: kW * 100, also 20 = 200 W. Darunter bleibt die
+// Kachel weiss ("Netz"), damit das Pendeln des Speichers um 0 nicht flackert.
+const int NETZ_SCHWELLE = 20;
+
 const uint32_t DATEN_TIMEOUT_MS = 90000;   // ohne Modbus-Daten -> Striche
 const uint32_t PULS_MS          = 500;     // Dauer der "1" beim Button
 const uint32_t MENUE_ZURUECK_MS = 30000;   // Untermenue schliesst sich selbst
@@ -323,11 +328,12 @@ void zeichneHaupt() {
   symbolSonne(X1 + 75, Y1 + 28);
   leistungsKachel(X1, Y1, kw(R_PV), "PV", WEISS);
 
-  // Netz: + Bezug, - Einspeisung
+  // Netz: + Bezug, - Einspeisung; innerhalb von +/-NETZ_SCHWELLE neutral weiss
   int n = gueltig(R_NETZ) ? wert(R_NETZ) : 0;
-  uint32_t nf = n > 0 ? ROT : (n < 0 ? GRUEN : WEISS);
+  bool bezug = n > NETZ_SCHWELLE, einsp = n < -NETZ_SCHWELLE;
+  uint32_t nf = bezug ? ROT : (einsp ? GRUEN : WEISS);
   symbolMast(X2 + 75, Y1 + 28, nf);
-  leistungsKachel(X2, Y1, kw(R_NETZ), n > 0 ? "Bezug" : (n < 0 ? "Einspeisung" : "Netz"), nf);
+  leistungsKachel(X2, Y1, kw(R_NETZ), bezug ? "Bezug" : (einsp ? "Einspeisung" : "Netz"), nf);
 
   // Speicher: Stand gross, Leistung darunter
   String soc = "--";
