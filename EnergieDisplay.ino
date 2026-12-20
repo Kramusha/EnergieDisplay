@@ -29,7 +29,8 @@
   Updates ueber WLAN (OTA): In der Arduino IDE erscheint das Display unter
   Werkzeuge > Port als Netzwerkport "energiedisplay". Das Passwort steht in
   secrets.h (OTA_PASSWORT). Voraussetzung: Partitionsschema mit zwei App-Plaetzen
-  (z. B. "Default 16MB with spiffs"). Der erste OTA-faehige Stand muss per USB
+  (z. B. "16M Flash (3MB APP/9.9MB FATFS)", NICHT "Huge APP"). Der erste
+  OTA-faehige Stand muss per USB
   aufgespielt werden.
 
   Bibliotheken (Arduino Bibliotheksverwalter):
