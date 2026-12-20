@@ -5,7 +5,7 @@
   (Max Power / Normal / Ueberschuss) sowie einen fuer das Garagentor.
 
   Datenfluss:
-    Loxone -> ESP32    : Modbus TCP (Port 502), Holding-Register 0..5
+    Loxone -> ESP32    : Modbus TCP (Port 502), Holding-Register 0..8
     ESP32  -> Loxberry : MQTT (nur die Buttons, Impuls "1" dann "0")
 
   Register (16 Bit mit Vorzeichen):
@@ -15,6 +15,9 @@
     3 Verbrauch   kW * 100
     4 Ladestand   %
     5 Lebenszeichen (Loxone wechselt alle 30 s zwischen 0 und 1)
+    6 Modus Max Power aktiv   (1 = aktiv, 0 = nicht aktiv)
+    7 Modus Normal aktiv      (1 = aktiv, 0 = nicht aktiv)
+    8 Modus Ueberschuss aktiv (1 = aktiv, 0 = nicht aktiv)
 
   Aufteilung auf die zwei Kerne:
     loop()     Modbus, Touch, Zeichnen
@@ -141,7 +144,9 @@ LGFX_Sprite bild(&lcd);      // Zeichenpuffer im PSRAM -> kein Flackern
 // Loxone ist Modbus-Master und schreibt, der ESP32 ist Slave und haelt die Register.
 // Neuer Wert: hier vor R_ANZAHL eintragen, in Loxone einen Aktor anlegen und in
 // zeichneHaupt() anzeigen. R_ANZAHL bleibt immer der letzte Eintrag.
-enum { R_PV, R_NETZ, R_SPEICHER, R_VERBRAUCH, R_SOC, R_LEBEN, R_ANZAHL };
+enum { R_PV, R_NETZ, R_SPEICHER, R_VERBRAUCH, R_SOC, R_LEBEN,
+       R_MODUS0, R_MODUS1, R_MODUS2,      // Modus-Rueckmeldungen, Reihenfolge wie im Menue
+       R_ANZAHL };
 ModbusIP mb;
 // empfangen[]: wurde das Register seit dem Start beschrieben? (sonst "--" statt 0)
 // letzteDaten / jeDaten: Zeitpunkt des letzten Schreibzugriffs fuer den Timeout.
@@ -370,8 +375,9 @@ void zeichneHaupt() {
          textdatum_t::middle_right);
 }
 
-// Untermenue: Zurueck-Feld und drei grosse Buttons. Ein gedrueckter Button leuchtet
-// kurz in seiner Farbe und meldet, ob der Befehl abgesetzt werden konnte
+// Untermenue: Zurueck-Feld und drei grosse Buttons. Der aktive Modus (laut Loxone)
+// ist in seiner Farbe gefuellt; ein gerade angetippter Button bekommt kurz einen
+// weissen Rahmen und meldet, ob der Befehl abgesetzt werden konnte
 // ("gesendet" ist keine Bestaetigung von Loxone).
 // Fuer einen weiteren Menue-Button: TOPIC_BUTTON, T_GARAGE, T_ANZAHL, namen,
 // farben, die Schleife mit "3", die Hoehen (130/140) und den Touch-Bereich anpassen.
@@ -384,14 +390,24 @@ void zeichneMenue() {
   const uint32_t farben[3] = {ROT, BLAU, GRUEN};
   for (int i = 0; i < 3; i++) {
     int y = 56 + i * 140;
-    bool aktiv = gedrueckt == i;
-    bild.fillRoundRect(6, y, 308, 130, 14, aktiv ? farben[i] : KACHEL);
-    bild.fillRoundRect(20, y + 25, 10, 80, 4, aktiv ? WEISS : farben[i]);
+    // Modus aktiv = Rueckmeldung von Loxone (Register R_MODUS0..2 == 1):
+    // Button komplett in seiner Farbe. Ohne frische Daten gilt kein Modus als aktiv.
+    bool modus = gueltig(R_MODUS0 + i) && wert(R_MODUS0 + i) == 1;
+    // gedrueckt = Antippen gerade eben: weisser Rahmen und Status als Rueckmeldung.
+    bool druck = gedrueckt == i;
+    bild.fillRoundRect(6, y, 308, 130, 14, modus ? farben[i] : KACHEL);
+    bild.fillRoundRect(20, y + 25, 10, 80, 4, modus ? WEISS : farben[i]);
+    if (druck) {
+      bild.drawRoundRect(6, y, 308, 130, 14, WEISS);
+      bild.drawRoundRect(7, y + 1, 306, 128, 13, WEISS);
+    }
+    uint32_t schrift = modus ? SCHWARZ : WEISS;
     bild.setTextSize(1.5f);      // efont kennt Umlaute
-    text(namen[i], 170, y + 55, &fonts::efontJA_24_b, aktiv ? SCHWARZ : WEISS);
+    text(namen[i], 170, y + 55, &fonts::efontJA_24_b, schrift);
     bild.setTextSize(1);
-    if (aktiv) text(gesendet ? "gesendet" : "MQTT nicht verbunden", 170, y + 100,
-                    &fonts::efontJA_16, SCHWARZ);
+    if (druck) text(gesendet ? "gesendet" : "MQTT nicht verbunden", 170, y + 100,
+                    &fonts::efontJA_16, schrift);
+    else if (modus) text("aktiv", 170, y + 100, &fonts::efontJA_16, schrift);
   }
 }
 
