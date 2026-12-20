@@ -26,6 +26,12 @@
 
   Werte liegen ausschliesslich im RAM.
 
+  Updates ueber WLAN (OTA): In der Arduino IDE erscheint das Display unter
+  Werkzeuge > Port als Netzwerkport "energiedisplay". Das Passwort steht in
+  secrets.h (OTA_PASSWORT). Voraussetzung: Partitionsschema mit zwei App-Plaetzen
+  (z. B. "Default 16MB with spiffs"). Der erste OTA-faehige Stand muss per USB
+  aufgespielt werden.
+
   Bibliotheken (Arduino Bibliotheksverwalter):
     - LovyanGFX           (lovyan03)
     - modbus-esp8266      (Alexander Emelianov)
@@ -38,10 +44,18 @@
 #include <PubSubClient.h>
 #include <LovyanGFX.hpp>
 #include <time.h>
+#include <ArduinoOTA.h>      // Firmware-Update ueber WLAN
 
 #include "secrets.h"   // WLAN- und MQTT-Zugangsdaten
 
+#ifndef OTA_PASSWORT
+#error "OTA_PASSWORT fehlt in secrets.h (siehe secrets.h.example)"
+#endif
+
 // ---------------- Einstellungen ----------------
+// Name des Displays im Netzwerk (Anzeige als Port in der Arduino IDE).
+const char* OTA_HOSTNAME = "energiedisplay";
+
 // MQTT-Topics der Buttons. 0..2 = Reihenfolge im Menue (oben -> unten), muss zu
 // namen[] und farben[] in zeichneMenue() passen. 3 = Garagentor (Hauptseite).
 enum { T_GARAGE = 3, T_ANZAHL = 4 };
@@ -172,6 +186,7 @@ WiFiClient netz;
 PubSubClient mqtt(netz);
 QueueHandle_t buttonQueue;
 volatile bool mqttOk = false;
+volatile int  otaProzent = -1;   // -1 = kein Update; 0..100 = Fortschritt (Overlay)
 
 // Endlosschleife (alle 20 ms): WLAN ueberwachen, Uhrzeit holen, MQTT verbinden,
 // Button-Impulse senden.
@@ -184,6 +199,18 @@ void netzTask(void*) {
 
   mqtt.setServer(MQTT_SERVER, MQTT_PORT);
   mqtt.setSocketTimeout(3);
+
+  // OTA: Der Upload laeuft innerhalb von ArduinoOTA.handle() in diesem Task.
+  // Der Fortschritt wird nur in otaProzent abgelegt, gezeichnet wird in zeichne().
+  bool otaGestartet = false;
+  ArduinoOTA.setHostname(OTA_HOSTNAME);
+  ArduinoOTA.setPassword(OTA_PASSWORT);
+  ArduinoOTA.onStart([]() { otaProzent = 0; });
+  ArduinoOTA.onProgress([](unsigned int fertig, unsigned int gesamt) {
+    otaProzent = gesamt ? (int)((uint64_t)fertig * 100 / gesamt) : 0;
+  });
+  ArduinoOTA.onEnd([]() { otaProzent = 100; });
+  ArduinoOTA.onError([](ota_error_t) { otaProzent = -1; });
 
   for (;;) {
     uint32_t jetzt = millis();
@@ -198,6 +225,10 @@ void netzTask(void*) {
       }
     } else {
       wlanWegSeit = jetzt;
+
+      // OTA erst starten, wenn das WLAN steht; handle() wartet auf einen Upload.
+      if (!otaGestartet) { ArduinoOTA.begin(); otaGestartet = true; }
+      ArduinoOTA.handle();
 
       // NTP: bis zum Erfolg alle 15 s, danach alle 4 Stunden
       bool zeitOk = time(nullptr) > 1700000000;
@@ -415,6 +446,18 @@ void zeichneMenue() {
 void zeichne() {
   bild.fillScreen(SCHWARZ);
   if (menue) zeichneMenue(); else zeichneHaupt();
+
+  // Waehrend eines Updates: Fortschrittsanzeige ueber allem.
+  int ota = otaProzent;
+  if (ota >= 0) {
+    bild.fillRoundRect(20, 190, 280, 110, 12, KACHEL);
+    bild.drawRoundRect(20, 190, 280, 110, 12, GELB);
+    text("Update läuft", 160, 222, &fonts::efontJA_24_b, WEISS);
+    bild.drawRoundRect(40, 250, 240, 18, 4, GRAU);
+    bild.fillRoundRect(42, 252, max(4, 236 * ota / 100), 14, 3, GELB);
+    String proz = String(ota) + " %";
+    text(proz.c_str(), 160, 284, &fonts::efontJA_16, GRAU);
+  }
   bild.pushSprite(0, 0);
 }
 
